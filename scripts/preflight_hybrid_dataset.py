@@ -453,7 +453,7 @@ class Validation:
                             self.fail(f"{path.name}:{line_number}: position_sec must be a non-negative integer")
             flush_event_ids()
             event_db.close()
-                self.counts["player/playback_events"] = playback_count
+        self.counts["player/playback_events"] = playback_count
 
         ad_campaigns = self.read_csv(
             "ads/ad_campaigns.csv",

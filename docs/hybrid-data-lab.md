@@ -12,9 +12,9 @@ Both modes produce a teaching workload, not a recovered copy of the original cou
 
 ## 1. Why these sources
 
-### Wikidata — content metadata
+### Optional Wikidata mode — content metadata
 
-Wikidata provides structured film metadata and permits reuse of its structured data under CC0. The project fetches a bounded, recent-release slice through the public SPARQL endpoint. The fetched snapshot is cached locally so later generation runs do not depend on the API being available.
+Wikidata mode provides an externally sourced film catalogue. It fetches a bounded, recent-release slice through the public SPARQL endpoint. The retrieved snapshot is cached locally so later runs can be reproducible without refetching. This mode is optional; synthetic-only mode is the default and has no external catalogue dependency.
 
 Source and policy:
 - https://www.wikidata.org/wiki/Wikidata:Database_download
@@ -36,10 +36,12 @@ The pageview API needs a descriptive User-Agent. The client sends requests seque
 
 ~~~mermaid
 flowchart TD
-    WD["Wikidata SPARQL<br/>CC0 film metadata"] --> SNAP["External catalogue snapshot<br/>data/external/wikidata"]
-    SNAP --> FACTORY["Hybrid dataset factory<br/>fixed seed + date range + scale"]
-    FACTORY --> RAW["Source-shaped OTT feeds<br/>data/hybrid/raw"]
-    WV["Wikimedia pageviews<br/>CC0 public-interest signal"] --> SIDE["External signal sidecar<br/>data/external/wikimedia"]
+    SYN["Seeded synthetic catalogue"] --> FACTORY["Dataset factory<br/>fixed seed + date range + size target"]
+    WD["Optional Wikidata SPARQL<br/>CC0 film metadata"] --> SNAP["External catalogue snapshot"]
+    SNAP --> FACTORY
+    FACTORY --> RAW["Source-shaped OTT feeds<br/>data/hybrid or data/synthetic"]
+    WV["Optional Wikimedia pageviews"] --> SIDE["External signal sidecar"]
+    SIDE -. "sampling prior only" .-> FACTORY
     RAW --> REPLAY["Kafka replay producer"]
     REPLAY --> KAFKA["Kafka topic contracts"]
     KAFKA --> BRONZE["Append-only Bronze + DLQ"]

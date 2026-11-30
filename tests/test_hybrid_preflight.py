@@ -97,3 +97,25 @@ def test_hybrid_preflight_detects_broken_foreign_keys(tmp_path):
     report = PREFLIGHT.validate_dataset(args.output)
     assert report["status"] == "failed"
     assert any("Rating references unknown profile_id" in error for error in report["errors"])
+
+
+
+def test_hybrid_preflight_accepts_synthetic_only_catalogue_without_external_claims(tmp_path):
+    args = args_for(tmp_path, "synthetic")
+    args.catalog_mode = "synthetic"
+    args.catalog = str(tmp_path / "not-required.json")
+    generate_dataset(args)
+
+    root = Path(args.output)
+    catalogue = json.loads(
+        (root / "content" / "catalog_2026-11-01.json").read_text(encoding="utf-8")
+    )
+    manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+
+    report = PREFLIGHT.validate_dataset(args.output)
+    assert report["status"] == "passed", report["errors"]
+    assert manifest["dataset_type"] == "synthetic"
+    assert manifest["input_snapshots"] == {}
+    assert all(row["provenance"] == "synthetic_generated" for row in catalogue)
+    assert all("wikidata_qid" not in row for row in catalogue)
+    assert all("external_license" not in row for row in catalogue)

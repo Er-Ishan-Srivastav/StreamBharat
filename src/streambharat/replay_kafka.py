@@ -44,7 +44,7 @@ class SourceSpec:
 
 SOURCE_SPECS = {
     "player_events": SourceSpec(
-        "player_events", "player", "playback_*.json", "jsonl",
+        "player_events", "player", "playback_*.json*", "jsonl",
         "server_ts", "user_id", "ott.player.events", 0,
     ),
     "billing_subscr": SourceSpec(
@@ -154,6 +154,25 @@ def _iter_file_records(
     return records
 
 
+def _iter_sorted_player_file_records(
+    path: Path,
+    spec: SourceSpec,
+    start: datetime,
+    end_exclusive: datetime,
+) -> Iterator[tuple[datetime, int, int, str, str | None, str, str, int]]:
+    """Stream one pre-sorted player chunk; each chunk is bounded by the factory."""
+    for line_number, row, raw_value in _read_file(path, spec.file_format):
+        event_time = record_time(row, spec, start)
+        if not (start <= event_time < end_exclusive):
+            continue
+        key_value = row.get(spec.key_field)
+        key = str(key_value) if key_value not in (None, "") else None
+        yield (
+            event_time, spec.source_index, line_number, spec.topic, key,
+            raw_value, f"{spec.relative_path}/{path.name}", line_number,
+        )
+
+
 def iter_source_records(
     data_root: str | Path,
     spec: SourceSpec,
@@ -167,11 +186,22 @@ def iter_source_records(
             f"No source files found for {spec.alias}: {folder / spec.file_pattern}"
         )
 
-    # Player history is partitioned by server-arrival day. Process one file at a
-    # time; the filename order preserves the source arrival-day boundary.
+    if spec.alias == "player_events":
+        # Every arrival-date source/chunk file is sorted at write time. Merge
+        # the streams lazily instead of loading all scale chunks into memory.
+        streams = [
+            _iter_sorted_player_file_records(path, spec, start, end_exclusive)
+            for path in files
+        ]
+        yield from heapq.merge(
+            *streams, key=lambda item: (item[0], item[1], item[2])
+        )
+        return
+
+    # The non-player feeds remain compact single-file sources and are sorted
+    # in memory as before.
     for path in files:
-        records = _iter_file_records(path, spec, start, end_exclusive)
-        yield from records
+        yield from _iter_file_records(path, spec, start, end_exclusive)
 
 
 def iter_replay_records(

@@ -9,6 +9,10 @@ START_DATE="$(date -u +%Y-%m-01)"
 DAYS="7"
 USERS="500"
 CATALOG_SIZE="200"
+CATALOG_MODE="synthetic"
+TARGET_GIB="0"
+CHUNK_ROWS="25000"
+SCALE_SESSIONS_PER_BATCH="5000"
 MIN_YEAR="2018"
 CATALOG_LIMIT="300"
 PAGEVIEW_DAYS="30"
@@ -25,6 +29,10 @@ while (($#)); do
     --days) DAYS="$2"; shift 2 ;;
     --users) USERS="$2"; shift 2 ;;
     --catalog-size) CATALOG_SIZE="$2"; shift 2 ;;
+    --catalog-mode) CATALOG_MODE="$2"; shift 2 ;;
+    --target-gib) TARGET_GIB="$2"; shift 2 ;;
+    --chunk-rows) CHUNK_ROWS="$2"; shift 2 ;;
+    --scale-sessions-per-batch) SCALE_SESSIONS_PER_BATCH="$2"; shift 2 ;;
     --min-year) MIN_YEAR="$2"; shift 2 ;;
     --catalog-limit) CATALOG_LIMIT="$2"; shift 2 ;;
     --pageview-days) PAGEVIEW_DAYS="$2"; shift 2 ;;
@@ -42,8 +50,12 @@ Options:
   --start-date YYYY-MM-DD Business start date (default first day of current UTC month)
   --days N               Business period length (default 7)
   --users N              Synthetic user count (default 500)
-  --catalog-size N       Number of public catalogue titles to use (default 200)
-  --min-year YYYY        Earliest film release year in Wikidata (default 2018)
+  --catalog-size N       Number of generated or public catalogue titles (default 200)
+  --catalog-mode MODE    synthetic (offline default) or wikidata (optional external data)
+  --target-gib N         Grow the source tree to at least N GiB; e.g. 5 for a 5 GiB lab
+  --chunk-rows N         Maximum rows per sorted scale chunk (default 25000)
+  --scale-sessions-per-batch N  Bounded batch size for scale expansion (default 5000)
+  --min-year YYYY        Earliest film release year in Wikidata mode (default 2018)
   --catalog-limit N      Maximum catalogue records fetched (default 300)
   --pageview-days N      External pageview lookback (default 30)
   --pageview-articles N  Number of articles for pageviews (default 20)
@@ -53,8 +65,9 @@ Options:
   --overwrite            Replace an existing non-empty hybrid output directory
   -h, --help             Show this help
 
-The Wikidata catalogue is required. The Wikimedia pageview sidecar is optional.
-All external and synthetic data are stored under git-ignored data/ paths.
+Synthetic mode requires no external API or downloaded catalogue. Wikidata and
+Wikimedia data are optional and used only with --catalog-mode wikidata.
+All generated data are stored under git-ignored data/ paths.
 USAGE
       exit 0
       ;;
@@ -84,52 +97,73 @@ mkdir -p data/external/wikidata data/external/wikimedia
 CATALOG_FILE="data/external/wikidata/catalog.json"
 PAGEVIEWS_FILE="data/external/wikimedia/pageviews.jsonl"
 
-if [[ "$REUSE_CATALOG" == "true" ]]; then
-  if [[ ! -f "$CATALOG_FILE" ]]; then
-    echo "Requested cached catalogue does not exist: $CATALOG_FILE" >&2
+if [[ "$CATALOG_MODE" != "synthetic" && "$CATALOG_MODE" != "wikidata" ]]; then
+  echo "--catalog-mode must be synthetic or wikidata." >&2
+  exit 2
+fi
+
+if [[ "$CATALOG_MODE" == "wikidata" ]]; then
+  if [[ "$REUSE_CATALOG" == "true" ]]; then
+    if [[ ! -f "$CATALOG_FILE" ]]; then
+      echo "Requested cached catalogue does not exist: $CATALOG_FILE" >&2
+      exit 2
+    fi
+    echo "Reusing cached Wikidata catalogue snapshot: $CATALOG_FILE"
+  else
+    echo "[1/5] Fetching the current Wikidata CC0 film catalogue..."
+    python3 scripts/fetch_wikidata_catalog.py \
+      --min-year "$MIN_YEAR" \
+      --limit "$CATALOG_LIMIT" \
+      --output "$CATALOG_FILE"
+  fi
+
+  if [[ "$SKIP_PAGEVIEWS" != "true" ]]; then
+    echo "[2/5] Fetching the optional Wikimedia pageview sidecar..."
+    python3 scripts/fetch_wikimedia_pageviews.py \
+      --catalog "$CATALOG_FILE" \
+      --days "$PAGEVIEW_DAYS" \
+      --end-date "$PAGEVIEW_END_DATE" \
+      --articles "$PAGEVIEW_ARTICLES" \
+      --output "$PAGEVIEWS_FILE"
+  else
+    echo "[2/5] Skipping Wikimedia pageviews as requested."
+  fi
+else
+  if [[ "$REUSE_CATALOG" == "true" ]]; then
+    echo "--reuse-catalog is only valid with --catalog-mode wikidata." >&2
     exit 2
   fi
-  echo "Reusing cached Wikidata catalogue snapshot: $CATALOG_FILE"
-else
-  echo "[1/5] Fetching the current Wikidata CC0 film catalogue..."
-  python3 scripts/fetch_wikidata_catalog.py \
-    --min-year "$MIN_YEAR" \
-    --limit "$CATALOG_LIMIT" \
-    --output "$CATALOG_FILE"
+  echo "[1/5] Building an entirely synthetic catalogue; no external source is contacted."
+  echo "[2/5] Skipping public pageviews; synthetic-only mode has no external-interest input."
+  SKIP_PAGEVIEWS="true"
 fi
 
-if [[ "$SKIP_PAGEVIEWS" != "true" ]]; then
-  echo "[2/5] Fetching the optional Wikimedia pageview sidecar..."
-  python3 scripts/fetch_wikimedia_pageviews.py \
-    --catalog "$CATALOG_FILE" \
-    --days "$PAGEVIEW_DAYS" \
-    --end-date "$PAGEVIEW_END_DATE" \
-    --articles "$PAGEVIEW_ARTICLES" \
-    --output "$PAGEVIEWS_FILE"
-else
-  echo "[2/5] Skipping Wikimedia pageviews as requested."
-fi
-
-echo "[3/5] Generating the seeded hybrid OTT source dataset..."
+echo "[3/5] Generating the seeded OTT source dataset..."
 GENERATOR_ARGS=(
-  --catalog "$CATALOG_FILE"
+  --catalog-mode "$CATALOG_MODE"
   --output "$OUTPUT_ROOT"
   --start-date "$START_DATE"
   --days "$DAYS"
   --users "$USERS"
   --catalog-size "$CATALOG_SIZE"
   --seed "$SEED"
+  --target-gib "$TARGET_GIB"
+  --chunk-rows "$CHUNK_ROWS"
+  --scale-sessions-per-batch "$SCALE_SESSIONS_PER_BATCH"
 )
+if [[ "$CATALOG_MODE" == "wikidata" ]]; then
+  GENERATOR_ARGS+=(--catalog "$CATALOG_FILE")
+fi
 if [[ "$OVERWRITE" == "true" ]]; then
   GENERATOR_ARGS+=(--overwrite)
 fi
-if [[ "$SKIP_PAGEVIEWS" != "true" ]]; then
+if [[ "$CATALOG_MODE" == "wikidata" && "$SKIP_PAGEVIEWS" != "true" ]]; then
   GENERATOR_ARGS+=(--pageviews "$PAGEVIEWS_FILE")
 fi
-python3 scripts/generate_hybrid_dataset.py "${GENERATOR_ARGS[@]}"
+python3 scripts/generate_hybrid_dataset.py "\${GENERATOR_ARGS[@]}"
 
-if [[ "$SKIP_PAGEVIEWS" != "true" ]]; then
-  SNAPSHOT_DATE="${START_DATE:0:7}-01"
+if [[ "$CATALOG_MODE" == "wikidata" && "$SKIP_PAGEVIEWS" != "true" ]]; then
+  SNAPSHOT_DATE="\${START_DATE:0:7}-01"
   CATALOG_SNAPSHOT="$OUTPUT_ROOT/content/catalog_$SNAPSHOT_DATE.json"
   echo "[4/5] Joining public article interest to generated content IDs..."
   python3 scripts/build_public_interest_features.py \
@@ -141,17 +175,21 @@ else
   echo "[4/5] Skipping public-interest feature join."
 fi
 
-echo "[5/5] Running strict hybrid source preflight..."
+echo "[5/5] Running source preflight..."
 python3 scripts/preflight_hybrid_dataset.py \
   --data-root "$OUTPUT_ROOT" \
   --report logs/hybrid_preflight/latest.json
 
 echo
 echo "HYBRID DATA PREPARATION COMPLETE"
-echo "  source catalogue: $CATALOG_FILE"
+if [[ "$CATALOG_MODE" == "wikidata" ]]; then
+  echo "  source catalogue: $CATALOG_FILE"
+else
+  echo "  source catalogue: synthetic (no external download)"
+fi
 echo "  generated sources: $OUTPUT_ROOT"
 echo "  preflight report: logs/hybrid_preflight/latest.json"
-if [[ "$SKIP_PAGEVIEWS" != "true" ]]; then
+if [[ "$CATALOG_MODE" == "wikidata" && "$SKIP_PAGEVIEWS" != "true" ]]; then
   echo "  public-interest features: data/external/wikimedia/content_interest_features.csv"
   echo "  feature manifest: data/external/wikimedia/content_interest_features.manifest.json"
 fi

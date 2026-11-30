@@ -41,7 +41,7 @@ concurrency:
 jobs:
   spark-contract-tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
     services:
       postgres:
         image: postgres:16
@@ -110,6 +110,8 @@ jobs:
           bash -n scripts/*.sh config/*.sh
           docker compose -f docker-compose.kafka.yml config --quiet
           docker compose -f docker-compose.airflow.yml config --quiet
+      - name: Build the local Spark runtime image
+        run: docker build --progress=plain --file Dockerfile.spark --tag streambharat-spark:ci .
       - name: Apply and re-apply warehouse DDL/views on PostgreSQL 16
         run: |
           python - <<'PY'

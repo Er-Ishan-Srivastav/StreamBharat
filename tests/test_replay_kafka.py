@@ -9,6 +9,7 @@ from streambharat.replay_kafka import (
     parse_event_time,
     prepare_kafka_payload,
     record_time,
+    iter_source_records,
     replay_record_published,
 )
 
@@ -100,3 +101,50 @@ def test_non_android_and_pre_rollout_player_events_remain_schema_v1():
     )
     assert version == "1"
     assert payload == raw
+
+
+
+def test_chunked_player_files_are_lazily_merged_in_event_time_order(tmp_path):
+    import json
+    from pathlib import Path
+
+    from streambharat.replay_kafka import SOURCE_SPECS
+
+    player_dir = Path(tmp_path) / "player"
+    player_dir.mkdir(parents=True)
+    chunks = {
+        "playback_2026-11-01_part00001.jsonl": [
+            ("EVT-08", "2026-11-01T08:00:00+00:00"),
+            ("EVT-10", "2026-11-01T10:00:00+00:00"),
+        ],
+        "playback_2026-11-01_part00002.jsonl": [
+            ("EVT-07", "2026-11-01T07:00:00+00:00"),
+            ("EVT-09", "2026-11-01T09:00:00+00:00"),
+        ],
+    }
+    for filename, values in chunks.items():
+        (player_dir / filename).write_text(
+            "".join(
+                json.dumps({
+                    "event_id": event_id,
+                    "server_ts": timestamp,
+                    "user_id": "U000001",
+                }) + "\n"
+                for event_id, timestamp in values
+            ),
+            encoding="utf-8",
+        )
+
+    records = list(iter_source_records(
+        tmp_path,
+        SOURCE_SPECS["player_events"],
+        datetime(2026, 11, 1),
+        datetime(2026, 11, 2),
+    ))
+
+    assert [record[5] for record in records] == [
+        json.dumps({"event_id": "EVT-07", "server_ts": "2026-11-01T07:00:00+00:00", "user_id": "U000001"}),
+        json.dumps({"event_id": "EVT-08", "server_ts": "2026-11-01T08:00:00+00:00", "user_id": "U000001"}),
+        json.dumps({"event_id": "EVT-09", "server_ts": "2026-11-01T09:00:00+00:00", "user_id": "U000001"}),
+        json.dumps({"event_id": "EVT-10", "server_ts": "2026-11-01T10:00:00+00:00", "user_id": "U000001"}),
+    ]

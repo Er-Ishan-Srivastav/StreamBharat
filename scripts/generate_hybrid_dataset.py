@@ -22,7 +22,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Iterable
 
-GENERATOR_VERSION = "1.0.0"
+GENERATOR_VERSION = "1.1.0"
 STATES = [
     ("Mumbai", "Maharashtra", "mum"),
     ("Pune", "Maharashtra", "pnq"),
@@ -1005,15 +1005,15 @@ def generate(args: argparse.Namespace) -> dict:
             chunk_rows_writer.flush_all()
             akash_writer.flush_all()
             nimbus_writer.flush_all()
-            batch_bytes = (
-                chunk_rows_writer.bytes_written
+            # All files created by scale expansion are accounted through
+            # cumulative writer byte counters; avoid rescanning the growing
+            # output tree after every batch.
+            source_bytes = (
+                initial_bytes
+                + chunk_rows_writer.bytes_written
                 + akash_writer.bytes_written
                 + nimbus_writer.bytes_written
-                - (source_bytes - initial_bytes)
             )
-            # Writer counters are cumulative. The files just flushed are
-            # exactly the new bytes written since the previous batch.
-            source_bytes = directory_bytes(staging)
             batch_number += 1
 
         counts["playback_events"] += chunk_rows_writer.rows_written
@@ -1116,7 +1116,7 @@ def generate(args: argparse.Namespace) -> dict:
                 ),
             },
             "synthetic_generated": {
-                "domains": ["catalogue" if catalog_mode == "synthetic" else "users", "users", "profiles", "playback", "subscriptions", "settlements", "search", "ratings", "ads", "cdn", "licences", "reference"],
+                "domains": (["catalogue"] if catalog_mode == "synthetic" else []) + ["users", "profiles", "playback", "subscriptions", "settlements", "search", "ratings", "ads", "cdn", "licences", "reference"],
                 "description": (
                     "Catalogue metadata and all platform activity, commercial events and operational telemetry are generated test data."
                     if catalog_mode == "synthetic"

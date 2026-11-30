@@ -921,8 +921,8 @@ def generate(args: argparse.Namespace) -> dict:
         source_bytes = directory_bytes(staging)
         initial_bytes = source_bytes
         chunk_rows_writer = JsonlChunkWriter(staging / "player", chunk_rows)
-        akash_writer = TextChunkWriter(staging / "cdn", "akashcdn_", ".log", chunk_rows)
-        nimbus_writer = TextChunkWriter(staging / "cdn", "nimbusedge_", ".tsv", chunk_rows)
+        akash_writer = TextChunkWriter(staging / "cdn", "akashcdn_", "log", chunk_rows)
+        nimbus_writer = TextChunkWriter(staging / "cdn", "nimbusedge_", "tsv", chunk_rows)
         scale_sessions = 0
         scale_event_sequence = 0
         batch_number = 0

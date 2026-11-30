@@ -297,3 +297,49 @@ def test_pageview_prior_rejects_observations_at_or_after_simulation_start(tmp_pa
         assert "must be earlier than simulation start" in str(exc)
     else:
         raise AssertionError("Expected pageviews on the simulation start date to be rejected")
+
+
+
+def test_synthetic_mode_needs_no_external_catalogue_and_has_truthful_provenance(tmp_path):
+    args = args_for(tmp_path, "synthetic")
+    args.catalog_mode = "synthetic"
+    args.catalog = str(tmp_path / "does-not-exist.json")
+
+    manifest = GENERATOR.generate(args)
+    root = Path(args.output)
+    catalogue = json.loads(
+        (root / "content" / "catalog_2026-11-01.json").read_text(encoding="utf-8")
+    )
+
+    assert manifest["dataset_type"] == "synthetic"
+    assert manifest["input_snapshots"] == {}
+    assert manifest["configuration"]["catalog_mode"] == "synthetic"
+    assert all(row["provenance"] == "synthetic_generated" for row in catalogue)
+    assert all(row["synthetic_catalogue_id"] for row in catalogue)
+    assert all("wikidata_qid" not in row for row in catalogue)
+    assert all("external_license" not in row for row in catalogue)
+    assert not manifest["provenance"]["public_external"]["license"]
+    assert "catalogue" in manifest["provenance"]["synthetic_generated"]["domains"]
+
+
+def test_scale_factory_reaches_measured_byte_target_with_chunked_feeds(tmp_path):
+    args = args_for(tmp_path, "scale")
+    args.catalog_mode = "synthetic"
+    args.catalog = str(tmp_path / "unused-catalogue.json")
+    args.target_gib = 0.002
+    args.chunk_rows = 1000
+    args.scale_sessions_per_batch = 100
+
+    manifest = GENERATOR.generate(args)
+    root = Path(args.output)
+    storage = manifest["storage"]
+
+    assert storage["target_bytes"] == int(0.002 * (1024 ** 3))
+    assert storage["source_bytes_excluding_manifest"] >= storage["target_bytes"]
+    assert storage["overshoot_bytes"] == (
+        storage["source_bytes_excluding_manifest"] - storage["target_bytes"]
+    )
+    assert storage["scale_generation"]["bounded_memory_writer"] is True
+    assert storage["scale_generation"]["sessions_added"] > 0
+    assert list((root / "player").glob("playback_*_part*.jsonl"))
+    assert list((root / "cdn").glob("*_part*.log")) or list((root / "cdn").glob("*_part*.tsv"))

@@ -11,7 +11,9 @@ import csv
 import hashlib
 import json
 import re
+import sqlite3
 import sys
+import tempfile
 from collections import Counter
 from datetime import date, datetime
 from pathlib import Path
@@ -94,7 +96,8 @@ class Validation:
         except json.JSONDecodeError as exc:
             self.fail(f"Invalid manifest.json: {exc}")
             return {}
-        self.check("dataset_type", manifest.get("dataset_type") == "hybrid", str(manifest.get("dataset_type")))
+        dataset_type = manifest.get("dataset_type")
+        self.check("dataset_type", dataset_type in {"hybrid", "synthetic"}, str(dataset_type))
         self.check("schema_version", bool(manifest.get("schema_version")), "schema_version is missing")
         self.check("generator_version", bool(manifest.get("generator_version")), "generator_version is missing")
         self.check(
@@ -106,14 +109,27 @@ class Validation:
         )
         input_snapshots = manifest.get("input_snapshots", {})
         catalogue_input = input_snapshots.get("wikidata_catalogue", {})
-        self.check(
-            "Wikidata input snapshot metadata",
-            bool(catalogue_input.get("sha256"))
-            and catalogue_input.get("license") == "CC0-1.0"
-            and bool(catalogue_input.get("source_endpoint")),
-            "input snapshot checksum, CC0 licence or source endpoint is missing",
-        )
         pageviews_input = input_snapshots.get("wikimedia_pageviews")
+        if dataset_type == "hybrid":
+            self.check(
+                "Wikidata input snapshot metadata",
+                bool(catalogue_input.get("sha256"))
+                and catalogue_input.get("license") == "CC0-1.0"
+                and bool(catalogue_input.get("source_endpoint")),
+                "input snapshot checksum, CC0 licence or source endpoint is missing",
+            )
+        else:
+            self.check(
+                "synthetic-only source boundary",
+                not catalogue_input and pageviews_input is None,
+                "synthetic-only manifests must not declare Wikidata or Wikimedia input snapshots",
+            )
+            self.check(
+                "synthetic-only catalogue provenance",
+                not manifest.get("provenance", {}).get("public_external", {}).get("license")
+                and not manifest.get("provenance", {}).get("public_external", {}).get("source_url"),
+                "synthetic-only manifests must not claim an external source or licence",
+            )
         if pageviews_input is not None:
             self.check(
                 "Wikimedia pageview input metadata",
@@ -133,7 +149,7 @@ class Validation:
             self.check(
                 "pageview-weighted playback provenance",
                 manifest.get("configuration", {}).get("playback_title_sampling") == "pageview_weighted",
-                "pageview input exists but playback sampling mode is not pageview_weighted",
+                "pageview input exists but sampling mode is not pageview_weighted",
             )
         else:
             self.check(
@@ -159,7 +175,11 @@ class Validation:
             if not candidate.is_file():
                 self.fail(f"Manifest file is missing: {relative}")
                 continue
-            actual = hashlib.sha256(candidate.read_bytes()).hexdigest()
+            digest = hashlib.sha256()
+            with candidate.open("rb") as source_handle:
+                for block in iter(lambda: source_handle.read(1024 * 1024), b""):
+                    digest.update(block)
+            actual = digest.hexdigest()
             if actual != expected:
                 self.fail(f"Checksum mismatch: {relative}")
         return manifest
@@ -197,7 +217,11 @@ class Validation:
                     continue
                 ids.append(content_id)
                 catalog_by_id[str(content_id)] = row
-                qid = str(row.get("wikidata_qid", ""))
+                catalogue_key = str(
+                    row.get("wikidata_qid")
+                    or row.get("synthetic_catalogue_id")
+                    or content_id
+                )
                 public_facts = (
                     row.get("title"),
                     row.get("release_date"),
@@ -207,18 +231,18 @@ class Validation:
                     row.get("wikipedia_title"),
                     row.get("source_url"),
                 )
-                if qid in public_facts_by_qid and public_facts_by_qid[qid] != public_facts:
+                if catalogue_key in public_facts_by_qid and public_facts_by_qid[catalogue_key] != public_facts:
                     self.fail(
-                        f"{path.relative_to(self.root)}: public metadata changed across snapshots for {qid}"
+                        f"{path.relative_to(self.root)}: catalogue facts changed across snapshots for {catalogue_key}"
                     )
-                public_facts_by_qid.setdefault(qid, public_facts)
+                public_facts_by_qid.setdefault(catalogue_key, public_facts)
 
                 reasons = row.get("synthetic_change_reasons", [])
                 if not isinstance(reasons, list) or not set(reasons).issubset(allowed_change_reasons):
                     self.fail(
                         f"{path.relative_to(self.root)}: unknown synthetic catalogue change reason for {content_id}"
                     )
-                previous = previous_snapshot_by_qid.get(qid)
+                previous = previous_snapshot_by_qid.get(catalogue_key)
                 if previous:
                     if (
                         row.get("partner_id") != previous.get("partner_id")
@@ -234,12 +258,20 @@ class Validation:
                         self.fail(
                             f"{path.relative_to(self.root)}: unlabelled tier change for {content_id}"
                         )
-                previous_snapshot_by_qid[qid] = row
+                previous_snapshot_by_qid[catalogue_key] = row
 
-                if row.get("provenance") != "public_external+synthetic_derived":
-                    self.fail(f"{path.relative_to(self.root)}: unexpected catalogue provenance for {content_id}")
-                if not row.get("wikidata_qid"):
-                    self.fail(f"{path.relative_to(self.root)}: missing Wikidata QID for {content_id}")
+                if manifest.get("dataset_type") == "hybrid":
+                    if row.get("provenance") != "public_external+synthetic_derived":
+                        self.fail(f"{path.relative_to(self.root)}: unexpected catalogue provenance for {content_id}")
+                    if not row.get("wikidata_qid"):
+                        self.fail(f"{path.relative_to(self.root)}: missing Wikidata QID for {content_id}")
+                else:
+                    if row.get("provenance") != "synthetic_generated":
+                        self.fail(f"{path.relative_to(self.root)}: synthetic catalogue provenance is not synthetic_generated for {content_id}")
+                    if not row.get("synthetic_catalogue_id"):
+                        self.fail(f"{path.relative_to(self.root)}: missing synthetic_catalogue_id for {content_id}")
+                    if row.get("wikidata_qid") or row.get("external_license") or row.get("external_source"):
+                        self.fail(f"{path.relative_to(self.root)}: synthetic catalogue contains fabricated external metadata for {content_id}")
                 if not row.get("title") or not row.get("release_date"):
                     self.fail(f"{path.relative_to(self.root)}: missing title or release date for {content_id}")
             if len(ids) != len(set(ids)):
@@ -341,58 +373,87 @@ class Validation:
             if amount < 0:
                 self.fail(f"Settlement has invalid amount_inr: {row.get('settlement_id')}")
 
-        playback_files = sorted((self.root / "player").glob("playback_*.json"))
-        self.check("playback arrival files", bool(playback_files), "no player/playback_*.json files")
+        playback_files = sorted((self.root / "player").glob("playback_*.json*"))
+        self.check("playback arrival files", bool(playback_files), "no player/playback_*.json or chunked JSONL files")
         playback_count = 0
-        event_ids = set()
         arrival_dates = []
-        for path in playback_files:
-            expected_name = re.fullmatch(r"playback_(\d{4}-\d{2}-\d{2})\.json", path.name)
-            if not expected_name:
-                self.fail(f"Unexpected playback file name: {path.name}")
-                continue
-            arrival_date = date.fromisoformat(expected_name.group(1))
-            arrival_dates.append(arrival_date)
-            with path.open("r", encoding="utf-8") as handle:
-                for line_number, line in enumerate(handle, start=1):
-                    if not line.strip():
-                        continue
-                    playback_count += 1
-                    try:
-                        row = json.loads(line)
-                    except json.JSONDecodeError:
-                        self.fail(f"{path.name}:{line_number}: invalid JSON")
-                        continue
-                    if not isinstance(row, dict):
-                        self.fail(f"{path.name}:{line_number}: playback record must be an object")
-                        continue
-                    event_id = row.get("event_id")
-                    if not event_id or event_id in event_ids:
-                        self.fail(f"{path.name}:{line_number}: missing or duplicate event_id {event_id}")
-                    event_ids.add(event_id)
-                    if row.get("user_id") not in user_set:
-                        self.fail(f"{path.name}:{line_number}: unknown user_id {row.get('user_id')}")
-                    if row.get("profile_id") not in profile_set:
-                        self.fail(f"{path.name}:{line_number}: unknown profile_id {row.get('profile_id')}")
-                    elif profile_to_user.get(str(row.get("profile_id"))) != str(row.get("user_id")):
-                        self.fail(f"{path.name}:{line_number}: profile does not belong to user")
-                    if row.get("content_id") not in content_set:
-                        self.fail(f"{path.name}:{line_number}: unknown content_id {row.get('content_id')}")
-                    if row.get("event_type") not in EVENT_TYPES:
-                        self.fail(f"{path.name}:{line_number}: invalid event_type {row.get('event_type')}")
-                    if row.get("provenance") != "synthetic_generated":
-                        self.fail(f"{path.name}:{line_number}: playback provenance is not synthetic_generated")
-                    try:
-                        server_date = datetime.fromisoformat(row["server_ts"]).date()
-                        datetime.fromisoformat(row["client_ts"])
-                    except (KeyError, TypeError, ValueError):
-                        self.fail(f"{path.name}:{line_number}: invalid client_ts/server_ts")
-                        continue
-                    if server_date != arrival_date:
-                        self.fail(f"{path.name}:{line_number}: server_ts date {server_date} != file date {arrival_date}")
-                    if not isinstance(row.get("position_sec"), int) or row["position_sec"] < 0:
-                        self.fail(f"{path.name}:{line_number}: position_sec must be a non-negative integer")
-        self.counts["player/playback_events"] = playback_count
+        # A disk-backed index avoids retaining millions of playback event IDs in RAM.
+        with tempfile.TemporaryDirectory(prefix="streambharat-preflight-") as temp_dir:
+            event_db = sqlite3.connect(str(Path(temp_dir) / "event-ids.sqlite"))
+            event_db.execute("PRAGMA journal_mode=OFF")
+            event_db.execute("PRAGMA synchronous=OFF")
+            event_db.execute("PRAGMA temp_store=FILE")
+            event_db.execute("CREATE TABLE event_ids (event_id TEXT PRIMARY KEY)")
+            event_id_batch = []
+
+            def flush_event_ids() -> None:
+                if not event_id_batch:
+                    return
+                before = event_db.total_changes
+                event_db.executemany(
+                    "INSERT OR IGNORE INTO event_ids(event_id) VALUES (?)",
+                    ((value,) for value in event_id_batch),
+                )
+                if event_db.total_changes - before != len(event_id_batch):
+                    self.fail("Duplicate playback event_id detected")
+                event_db.commit()
+                event_id_batch.clear()
+
+            for path in playback_files:
+                expected_name = re.fullmatch(
+                    r"playback_(\d{4}-\d{2}-\d{2})(?:_part\d{5})?\.(?:json|jsonl)",
+                    path.name,
+                )
+                if not expected_name:
+                    self.fail(f"Unexpected playback file name: {path.name}")
+                    continue
+                arrival_date = date.fromisoformat(expected_name.group(1))
+                arrival_dates.append(arrival_date)
+                with path.open("r", encoding="utf-8") as handle:
+                    for line_number, line in enumerate(handle, start=1):
+                        if not line.strip():
+                            continue
+                        playback_count += 1
+                        try:
+                            row = json.loads(line)
+                        except json.JSONDecodeError:
+                            self.fail(f"{path.name}:{line_number}: invalid JSON")
+                            continue
+                        if not isinstance(row, dict):
+                            self.fail(f"{path.name}:{line_number}: playback record must be an object")
+                            continue
+                        event_id = row.get("event_id")
+                        if not event_id:
+                            self.fail(f"{path.name}:{line_number}: missing event_id")
+                        else:
+                            event_id_batch.append(str(event_id))
+                            if len(event_id_batch) >= 10000:
+                                flush_event_ids()
+                        if row.get("user_id") not in user_set:
+                            self.fail(f"{path.name}:{line_number}: unknown user_id {row.get('user_id')}")
+                        if row.get("profile_id") not in profile_set:
+                            self.fail(f"{path.name}:{line_number}: unknown profile_id {row.get('profile_id')}")
+                        elif profile_to_user.get(str(row.get("profile_id"))) != str(row.get("user_id")):
+                            self.fail(f"{path.name}:{line_number}: profile does not belong to user")
+                        if row.get("content_id") not in content_set:
+                            self.fail(f"{path.name}:{line_number}: unknown content_id {row.get('content_id')}")
+                        if row.get("event_type") not in EVENT_TYPES:
+                            self.fail(f"{path.name}:{line_number}: invalid event_type {row.get('event_type')}")
+                        if row.get("provenance") != "synthetic_generated":
+                            self.fail(f"{path.name}:{line_number}: playback provenance is not synthetic_generated")
+                        try:
+                            server_date = datetime.fromisoformat(row["server_ts"]).date()
+                            datetime.fromisoformat(row["client_ts"])
+                        except (KeyError, TypeError, ValueError):
+                            self.fail(f"{path.name}:{line_number}: invalid client_ts/server_ts")
+                            continue
+                        if server_date != arrival_date:
+                            self.fail(f"{path.name}:{line_number}: server_ts date {server_date} != file date {arrival_date}")
+                        if not isinstance(row.get("position_sec"), int) or row["position_sec"] < 0:
+                            self.fail(f"{path.name}:{line_number}: position_sec must be a non-negative integer")
+            flush_event_ids()
+            event_db.close()
+                self.counts["player/playback_events"] = playback_count
 
         ad_campaigns = self.read_csv(
             "ads/ad_campaigns.csv",
@@ -511,6 +572,21 @@ class Validation:
                 manifest.get("playback_arrival_period", {}).get("start_date") == min(arrival_dates).isoformat()
                 and manifest.get("playback_arrival_period", {}).get("end_date") == max(arrival_dates).isoformat(),
                 f"manifest={manifest.get('playback_arrival_period')}, files={min(arrival_dates)}..{max(arrival_dates)}",
+            )
+        storage = manifest.get("storage", {})
+        requested_bytes = storage.get("target_bytes")
+        measured_bytes = storage.get("source_bytes_excluding_manifest")
+        if requested_bytes is not None:
+            self.check(
+                "scale target reached",
+                isinstance(measured_bytes, int) and measured_bytes >= int(requested_bytes),
+                f"target={requested_bytes}, measured={measured_bytes}",
+            )
+            self.check(
+                "scale byte measurement",
+                isinstance(storage.get("overshoot_bytes"), int)
+                and storage.get("overshoot_bytes") == max(0, int(measured_bytes or 0) - int(requested_bytes)),
+                "manifest byte/overshoot measurements are inconsistent",
             )
         if expected_rows.get("published_metrics", 0) == 0:
             self.warn("published_metrics.csv is intentionally header-only; no authentic baseline exists for reconciliation.")

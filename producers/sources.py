@@ -1,8 +1,9 @@
 """StreamBharat source systems and their Kafka topic/key contracts."""
 import csv
+import heapq
 import json
-import os
 import zlib
+from pathlib import Path
 from datetime import datetime, timedelta
 
 from replay_engine import Source, parse_ts
@@ -14,17 +15,27 @@ DOC = __doc__
 PLAYER_V2_FROM = datetime(2026, 10, 15)
 
 
-def read_player(ctx):
-    """Player files are named by server-arrival date and emitted at server_ts."""
-    for day in ctx.days():
-        path = f"{ctx.data}/player/playback_{day.isoformat()}.json"
-        if not os.path.exists(path):
-            continue
-        with open(path, encoding="utf-8") as handle:
-            rows = [json.loads(line) for line in handle if line.strip()]
-        rows.sort(key=lambda row: (row["server_ts"], row["event_id"]))
-        for row in rows:
+def _player_file_rows(path):
+    """Stream a player file already sorted by server_ts/event_id."""
+    with path.open(encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            row = json.loads(line)
             yield parse_ts(row["server_ts"]), row["user_id"], row
+
+
+def read_player(ctx):
+    """Merge sorted server-arrival chunks without loading a whole day into RAM."""
+    for day in ctx.days():
+        folder = Path(ctx.data) / "player"
+        paths = sorted(folder.glob(f"playback_{day.isoformat()}*.json*"))
+        if not paths:
+            continue
+        streams = [_player_file_rows(path) for path in paths]
+        yield from heapq.merge(
+            *streams, key=lambda item: (item[0], item[2]["event_id"])
+        )
 
 
 def player_version(event_time, record):

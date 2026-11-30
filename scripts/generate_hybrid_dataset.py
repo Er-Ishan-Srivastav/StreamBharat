@@ -371,7 +371,7 @@ def generate(args: argparse.Namespace) -> dict:
     rng = random.Random(args.seed)
     start = date.fromisoformat(args.start_date)
     end = start + timedelta(days=args.days - 1)
-    catalog_mode = getattr(args, "catalog_mode", "public")
+    catalog_mode = getattr(args, "catalog_mode", "wikidata")
     public_payload = None
     public_records: list[dict] = []
     pageviews_path = Path(args.pageviews) if getattr(args, "pageviews", None) else None
